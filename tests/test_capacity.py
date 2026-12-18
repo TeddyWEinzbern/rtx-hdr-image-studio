@@ -59,7 +59,7 @@ def test_preview_decode_preserves_source_metadata_and_orientation(tmp_path):
     Image.new("RGB", (4400, 2200), "red").save(path, exif=exif)
     pixels, info = load_image(path, preview=True)
     assert (info["width"], info["height"]) == (2200, 4400)
-    assert pixels.shape[:2] == (2160, 1080)
+    assert pixels.shape[:2] == (1080, 540)
     assert pixels[0, 0, 0] > 250
 
 

@@ -28,7 +28,7 @@ EIGHT_BIT_MODES = frozenset(
 )
 # A finite decoder guard, shared by workers and background GUI loaders.
 Image.MAX_IMAGE_PIXELS = MAX_PIXELS
-PREVIEW_BOUNDS = (3840, 2160)
+PREVIEW_BOUNDS = (1920, 1080)
 LARGE_IMAGE_PIXELS = 40_000_000  # Switch to bounded resampling, not an input limit.
 PREVIEW_FILTER = Image.Resampling.LANCZOS
 REDUCING_GAP = 3.0  # Area prefilter for large reductions, then a Lanczos-3 finish.

@@ -1,5 +1,61 @@
 # Testing and evidence
 
+## Version 1.3.0 pre-push verification
+
+- Current workspace and installed package matched the last built 1.3.0 wheel; 65 source, test and documentation files matched the source distribution before this evidence update.
+- CPU/UI: **292 passed**, 10 deselected; Ruff lint and format passed.
+- Real NVIDIA GPU: **6 passed**, 296 deselected, including export to all four formats.
+- Windows native graphics: **2 passed**, **2 skipped**, 298 deselected. FP16 GPU readback/resize and split composition passed; full-screen HDR and device-loss recovery require an active Windows HDR display and were skipped in the current display state. Earlier HDR-enabled results below retain their original validation context.
+- Version, release notes and package/source consistency were verified before publication.
+
+## 200 ms live-preview debounce update (2026-11-12)
+
+- Windows CPU/UI suite: **292 passed**, 10 GPU/native cases deselected.
+- Live-preview cases: **26 passed**, including resetting the 200 ms timer after each parameter change, immediate cancellation, early teardown not bypassing the timer, slow teardown not adding another delay, and stopping pending work on off/cancel/clear/close/manual preview.
+- Existing independent algorithm caches and reduced-input reuse remain covered, along with the real CPU worker cancellation/latest-result test.
+- Ruff lint, formatting and diff whitespace checks passed. GPU/native rendering behavior was not changed or re-tested for this scheduling-only update; the results below retain their original dates.
+
+## Version 1.3.0 validation (2026-11-04)
+
+| Check | Result |
+| --- | --- |
+| Windows CPU/UI suite, real Qt and imagecodecs | **285 passed**, 10 deselected |
+| New HDR format cases (included above) | **28 passed** |
+| Real NVIDIA GPU, including one inference exported to all four formats | **6 passed** |
+| Windows native HDR readback, composition, full-screen and recovery | **4 passed** |
+| Real AVIF/JXL/Ultra HDR 1000 nit reference, odd dimensions and black/highlight images | Passed |
+| AVIF embedded BT.2020/PQ color tags and negative-scRGB wide-gamut JXL preservation | Passed |
+| Ultra HDR SDR JPEG, gain-map JPEG, metadata extraction and linear HDR decode | Passed |
+| Non-finite input, codec verification failure, unsupported sizes, filename collisions | Passed |
+| Four format-specific metadata sidecars, preset round trip and format retention across algorithms | Passed |
+| Optional JSON export, default unchecked, omitted legacy field, all four formats and preset/reset retention | Passed |
+| Live preview scheduler/cache cases (included in CPU/UI total) | **19 passed** |
+| Immediate cancellation, latest-only restart, late-result rejection, off/cancel/export guards | Passed |
+| Algorithm cache restoration, 25 cancellation cycles with bounded job directories, cache clearing | Passed |
+| Reduced input reuse and preview-vs-original export inference dimensions | Passed |
+| Ruff lint/format, diff whitespace, isolated wheel/sdist build | Passed |
+
+The first native full-screen run hit the existing asynchronous HDR-ready timeout (10 seconds); an independent repeat of the full native suite passed all four cases. Offscreen CPU/UI and visible native tests were run separately for the final results. Physical display appearance and third-party viewer support are not established by buffer verification. Lossy AVIF/Ultra HDR output is not checked for sample equality; JPEG XL is exact relative to the converted 16-bit PQ data. See [format policies and limits](export-formats.md).
+
+Live preview smoke: a real 3840×2160 synthetic gradient was processed by NVIDIA and LumaGuide at 1920×1080. In this one local run, first NVIDIA preview took 2.718 s, LumaGuide with reduced-input reuse took 0.860 s, and returning to the cached NVIDIA result took 0.031 s without inference. Changing NVIDIA contrast during a real worker run immediately set cancellation; the replacement result contained the final contrast value. Both algorithm entries remained cached. The FP16 RGB HDR cache occupied 12,441,728 bytes including its NumPy header (about 11.9 MiB). These are workload-specific smoke timings, not a universal throughput benchmark. An earlier full-suite run hit an existing dead-owner cache cleanup assertion; its seven-test suite and the final complete 285-test run passed on repeat.
+
+## LumaGuide integration validation (2026-11-04, unreleased)
+
+| Check | Result |
+| --- | --- |
+| Windows CPU/UI suite with real Qt and imagecodecs | **238 passed**, 9 deselected |
+| Real NVIDIA inference, equivalence and worker/export regressions | **5 passed** |
+| Windows native HDR readback, resize, composition and recovery | **4 passed** |
+| New LumaGuide cases | **23 passed**, included in the CPU/UI total |
+| Independent comparison against supplied reference `engine.py`, all four presets, seeded 701×517 RGB input | Exact float32 scRGB match (maximum absolute error 0) |
+| Striped vs whole-image conversion, smoothing 0/0.65/1, singleton dimensions and multi-strip images | Passed |
+| Black, absolute neutral-white reference, finite bounded output, invalid settings | Passed |
+| Real JPEG XR round trip, real worker subprocess, independent UI parameter/preset retention | Passed |
+| Ruff lint, format and diff whitespace checks | Passed |
+| Local wheel build/install and Windows parameter-panel layout | Passed |
+
+These checks verify buffer values and native presentation behavior; they do not establish a subjective visual-quality preference between algorithms or validate physical luminance on every display. The reference `deband` parameter has no implementation and is not exposed. See [algorithm controls](algorithms.md).
+
 ## Version 1.2.1 validation (2026-11-02)
 
 Version 1.2.1 fixes the findings of two code audits (security/stability/performance and correctness). It adds 92 CPU/UI tests (`test_engine.py`, `test_job_cache.py`, `test_decoder.py`, `test_composition.py`, new cases in `test_images_and_export.py`, and device-loss recovery in `test_preview_async.py`) and 2 Windows native tests (GPU-side split composition read back against the CPU reference, and device-loss fault injection).
@@ -48,7 +104,7 @@ The audits' remaining low-priority suggestions were deliberately not changed in 
 | Ruff lint/format and isolated wheel/sdist builds | Passed |
 | Built package version, 26 Python modules and release-note contents | Verified |
 
-The current source/package version is 1.2.1. The measurements below retain their original development context; the front-end pixel ceiling remains distinct from available processing resources.
+The current source/package version is 1.3.0. The measurements below retain their original development context; the front-end pixel ceiling remains distinct from available processing resources.
 
 ## Preview anti-aliasing validation (2026-11-02)
 

@@ -13,6 +13,24 @@ from rtx_hdr_studio.ui.jobs import JobRunner
 
 @pytest.mark.gpu
 @pytest.mark.skipif(os.environ.get("RTX_HDR_RUN_GPU") != "1", reason="Explicit GPU opt-in required")
+def test_real_nvidia_result_exports_all_hdr_formats(tmp_path):
+    from rtx_hdr_studio.engine import NvidiaEngine
+    from rtx_hdr_studio.export import FORMATS, write_hdr
+
+    engine = NvidiaEngine()
+    try:
+        rgb = np.random.default_rng(6).integers(0, 256, (43, 115, 3), np.uint8)
+        scrgb = engine.convert(rgb, HdrSettings(luminance=1000), lambda _: None)
+        assert scrgb.max() > 1
+        for format in FORMATS:
+            output = write_hdr(tmp_path / ("nvidia" + FORMATS[format][1]), scrgb, format)
+            assert output.is_file() and output.stat().st_size > 0
+    finally:
+        engine.close()
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(os.environ.get("RTX_HDR_RUN_GPU") != "1", reason="Explicit GPU opt-in required")
 @pytest.mark.parametrize(
     "settings",
     [

@@ -1,0 +1,22 @@
+# Live preview
+
+Enable **Live preview** above the algorithm selector. It is off by default for a new window. Pixel-affecting changes, including algorithm controls, input transfer, alpha background, presets and algorithm selection, request a new preview **200 ms after the last update**. Each further change resets this timer. Enabling the mode or selecting an image can start its initial preview immediately; cached algorithm results are restored immediately. Export format and Export JSON do not change preview pixels. This switch is a window/session preference, separate from saved processing presets.
+
+If a preview is already running, changing parameters immediately terminates that worker. The next worker starts after both the 200 ms debounce and the old worker's teardown have completed; only the newest pending settings survive. If teardown takes longer than the debounce, no additional 200 ms wait is added. This prevents overlapping GPU/model allocations. Actual display latency also includes process startup, model loading, decoding, inference and presentation. Cancel, disabling Live preview, clearing the queue and closing the window stop the timer and clear pending automatic work. Generate preview and Export are explicit actions and override any pending timer. Export jobs hold their settings fixed and are not cancelled by the preview scheduler. Without Live preview, Generate preview remains available; changing parameters during a manual preview also cancels its obsolete generation.
+
+Existing generated content stays viewable while a live replacement is computed. Late events from cancelled or replaced workers do not overwrite the displayed result. Live errors are shown in the status line instead of opening repeated dialogs. After changing parameters, a retained older result is marked Outdated until it is regenerated.
+
+## Resolution and fidelity
+
+All preview decoding, algorithm inference and saved before/after/HDR previews fit inside **1920×1080**, with aspect ratio preserved and no upscaling. If width exceeds 1920 or height exceeds 1080, the image is reduced. For example, 4000×2000 becomes 1920×960, and 800×1600 becomes 540×1080. EXIF orientation is applied before interpreting the displayed bounds.
+
+Export still runs the algorithm at the original source dimensions. Spatial inference can differ between the reduced preview and full-resolution export. Preview results carry processing dimensions and a preview statistics scope; the status calls their measured peak Preview peak. Export statistics refer to the full-resolution image. Fullscreen enlarges the bounded preview; it does not generate a full-resolution processing result. The GPU memory estimate remains the focused image's full-resolution TrueHDR demand, not the bounded preview allocation.
+
+## Cache and resource policy
+
+- Each image keeps independent recent NVIDIA and LumaGuide results, including the parameter snapshot. Switching to an algorithm restores its saved preview first. A matching result skips inference; stale settings or a changed source file require regeneration.
+- An LRU cache holds at most eight image/algorithm pairs. Both pairs for the selected image are protected from eviction. This is a recent-result cache, not an unlimited edit history.
+- Inactive results retain bounded files and metadata references, not QPixmap/NumPy arrays or GPU textures. A 1920×1080 RGB FP16 HDR cache is about 11.9 MiB, one quarter of the former 3840×2160 cache. Display buffers, the active worker/model, decoder buffers and full-resolution export allocations are additional.
+- After the first successful generation, its color-managed, composited before-image can be reused as the reduced input across algorithms and parameter changes. The source file stamp and alpha background must match. Changing background or the source invalidates reuse. This avoids repeatedly decoding large originals after a good reduced input is available.
+- Formats without reduced-resolution decoding may still decode the original image during the initial load. Memory/resource checks remain active. Live preview does not promise bounded source-decoder memory or zero model-startup cost.
+- Replaced/evicted job directories are removed once no result, active read, worker or visible main/fullscreen canvas references them. Cancelled workers are reaped before their scratch files are removed. The last job log is retained until another job replaces it; clearing/closing releases cached results.

@@ -38,7 +38,7 @@ class Parameter(QWidget):
         layout.addLayout(row)
         self.slider = QuietSlider(Qt.Orientation.Horizontal)
         self.slider.setAccessibleName(title + " slider")
-        self.slider.setRange(low * self.scale, high * self.scale)
+        self.slider.setRange(round(low * self.scale), round(high * self.scale))
         layout.addWidget(self.slider)
         self.spin.valueChanged.connect(self._from_spin)
         self.slider.valueChanged.connect(self._from_slider)

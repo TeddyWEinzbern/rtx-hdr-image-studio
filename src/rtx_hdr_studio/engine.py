@@ -6,7 +6,7 @@ from typing import Protocol
 
 import numpy as np
 
-from .color import HdrStatistics, packed_pq_to_scrgb, srgb_to_linear
+from .color import LUMA_709, HdrStatistics, packed_pq_to_scrgb, srgb8_to_linear, srgb_to_linear
 from .native_vfx import NativeVfx
 from .resources import (
     GiB,
@@ -172,3 +172,67 @@ class NvidiaEngine:
             logging.getLogger(__name__).exception("CUDA synchronize during close failed")
         finally:
             self.effect.close()
+
+
+class LumaGuideEngine:
+    """CPU inverse tone mapping, with one global base shared by all output strips."""
+
+    name = "LumaGuide (CPU)"
+    output_range_trusted = True
+
+    def __init__(self, device=0):
+        self.last_statistics = None
+
+    def check_resources(self, width, height):
+        validate_size(width, height)
+        require_memory(max(width * height * 48, 128 * 1024**2), "LumaGuide CPU processing")
+
+    def convert(self, rgb, settings, progress):
+        from .lumaguide import expand, local_base
+
+        self.last_statistics = None
+        height, width = rgb.shape[:2]
+        self.check_resources(width, height)
+        p = settings.local
+        rows = strip_rows(width)
+
+        def linear(strip):
+            if settings.transfer == "srgb":
+                return srgb8_to_linear(strip)
+            return (strip.astype(np.float32) / 255) ** np.float32(2.2)
+
+        base = driver = None
+        try:
+            if p.smoothing > 0:
+                progress("Building LumaGuide highlight base")
+                driver = empty_image((height, width), np.float32)
+                for y in range(0, height, rows):
+                    lin = linear(rgb[y : y + rows]) * np.float32(2**p.exposure)
+                    driver[y : y + rows] = 0.5 * (lin @ LUMA_709) + 0.5 * lin.max(axis=2)
+                base = local_base(driver)
+                release_image(driver)
+                driver = None
+            progress("Expanding highlights with LumaGuide")
+            output = empty_image((height, width, 3), np.float32)
+            statistics = HdrStatistics()
+            for y in range(0, height, rows):
+                strip = expand(
+                    linear(rgb[y : y + rows]),
+                    p,
+                    base=base[y : y + rows] if base is not None else None,
+                ) / np.float32(80)
+                output[y : y + rows] = strip
+                statistics.add(strip)
+            self.last_statistics = statistics.result()
+            return output
+        finally:
+            release_image(driver)
+
+    def close(self):
+        pass
+
+
+def create_engine(settings):
+    if settings.algorithm == "lumaguide":
+        return LumaGuideEngine()
+    return NvidiaEngine(settings.device)

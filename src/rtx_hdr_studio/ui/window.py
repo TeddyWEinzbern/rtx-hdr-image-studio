@@ -3,6 +3,8 @@
 import json
 import logging
 import threading
+from collections import OrderedDict
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl
@@ -36,11 +38,13 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from ..decoder import DecoderClient
+from ..export import FORMATS
 from ..image_io import SUPPORTED
 from ..job_cache import create_owned_dir, jobs_root, new_job_id, purge_all_stale, remove_owned_dir
+from ..lumaguide import PRESETS as LOCAL_PRESETS
 from ..resources import gpu_capacity
 from ..runtime import output_dir
-from ..settings import HdrSettings
+from ..settings import HdrSettings, LumaGuideSettings
 from .canvas import CompareCanvas
 from .controls import Parameter
 from .dropdown import Dropdown
@@ -98,6 +102,16 @@ class StudioWindow(QMainWindow):
         self.setAcceptDrops(True)
         self.files: list[str] = []
         self.results: dict[str, dict] = {}
+        # File paths/settings only; inactive algorithms do not retain image arrays or textures.
+        self._preview_cache = OrderedDict()
+        self._loading_job_dirs = set()
+        self._live_pending = False
+        self._live_timer = QTimer(self)
+        self._live_timer.setSingleShot(True)
+        self._live_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._live_timer.setInterval(200)
+        self._live_timer.timeout.connect(self._start_pending_preview)
+        self._discard_preview = False
         self.outputs: dict[str, str] = {}
         self.job: JobRunner | None = None
         # Job cache directories created by this window. Results only live in memory,
@@ -115,6 +129,7 @@ class StudioWindow(QMainWindow):
         self.preview_loader = LatestTask(self, IMAGE_POOL)
         self.preview_loader.ready.connect(self._preview_loaded)
         self.preview_loader.failed.connect(self._preview_failed)
+        self.preview_loader.idle.connect(self._preview_reads_finished)
         self.metadata_loader = LatestTask(self)
         self.metadata_loader.ready.connect(self._metadata_ready)
         self.gpu_loader = LatestTask(self)
@@ -154,13 +169,13 @@ class StudioWindow(QMainWindow):
         heading = QLabel("RTX HDR Image Studio")
         heading.setObjectName("title")
         outer.addWidget(heading)
-        subtitle = QLabel("NVIDIA TrueHDR | HDR preview | FP16 linear scRGB JXR")
+        subtitle = QLabel("NVIDIA TrueHDR / LumaGuide | HDR preview and export")
         subtitle.setObjectName("muted")
         outer.addWidget(subtitle)
         toolbar = QHBoxLayout()
         self.add_button = self.button("Add images", self.choose_files, toolbar)
         self.preview_button = self.button("Generate preview", self.preview, toolbar)
-        self.export_button = self.button("Export JXR", self.export, toolbar)
+        self.export_button = self.button("Export", self.export, toolbar)
         self.export_button.setObjectName("primary")
         self.open_button = self.button("Open result", self.open_result, toolbar)
         self.cancel_button = self.button("Cancel", self.cancel, toolbar)
@@ -260,6 +275,15 @@ class StudioWindow(QMainWindow):
         content = QWidget()
         content.setObjectName("settings")
         right = QVBoxLayout(content)
+        self.live_preview = QCheckBox("Live preview")
+        self.live_preview.toggled.connect(self.live_preview_changed)
+        right.addWidget(self.live_preview)
+        self.algorithm = Dropdown()
+        self.algorithm.setAccessibleName("HDR algorithm")
+        self.algorithm.addItem("NVIDIA TrueHDR", "nvidia")
+        self.algorithm.addItem("LumaGuide (CPU)", "lumaguide")
+        self.algorithm.currentIndexChanged.connect(self.algorithm_changed)
+        right.addWidget(self.algorithm)
         self.preset = Dropdown()
         self.preset.setAccessibleName("HDR preset")
         self.preset.addItems([*PRESETS, "Custom"])
@@ -301,6 +325,21 @@ class StudioWindow(QMainWindow):
         self.debanding = QCheckBox("NVIDIA debanding")
         self.debanding.stateChanged.connect(self.parameter_changed)
         right.addWidget(self.debanding)
+        self.local_parameters = {}
+        for name, title, low, high, decimals, suffix in (
+            ("peak_nits", "Peak luminance", 100, 4000, 0, " nit"),
+            ("paper_white", "Paper white", 50, 500, 0, " nit"),
+            ("exposure", "Exposure", -3, 3, 2, " EV"),
+            ("highlight_start", "Highlight start", 0, 0.99, 2, ""),
+            ("curve", "Highlight curve", 1, 5, 2, ""),
+            ("smoothing", "Edge-aware smoothing", 0, 1, 2, ""),
+            ("saturation", "Saturation", 0, 2, 2, ""),
+            ("highlight_saturation", "Highlight saturation", 0, 2, 2, ""),
+        ):
+            control = Parameter(title, low, high, decimals=decimals, suffix=suffix)
+            control.changed.connect(self.local_parameter_changed)
+            self.local_parameters[name] = control
+            right.addWidget(control)
         self.transfer = Dropdown()
         self.transfer.addItem("Standard sRGB", "srgb")
         self.transfer.addItem("Gamma 2.2 encoded", "gamma22")
@@ -320,7 +359,14 @@ class StudioWindow(QMainWindow):
         self.button("Save preset", self.save_preset, presets)
         self.button("Load preset", self.load_preset, presets)
         right.addLayout(presets)
-        self.button("Reset", lambda: self.apply_settings(HdrSettings()), right)
+        self.button("Reset", self.reset_algorithm, right)
+        self.export_format = Dropdown()
+        self.export_format.setAccessibleName("Export format")
+        for key, (label, _, _) in FORMATS.items():
+            self.export_format.addItem(label, key)
+        right.addWidget(self.export_format)
+        self.export_json = QCheckBox("Export JSON")
+        right.addWidget(self.export_json)
         right.addWidget(QLabel("Output directory"))
         self.output_field = QLineEdit(str(self.destination))
         self.output_field.setReadOnly(True)
@@ -358,22 +404,54 @@ class StudioWindow(QMainWindow):
             transfer=self.transfer.currentData(),
             background=self.background.currentData(),
             device=self.device.value(),
+            algorithm=self.algorithm.currentData(),
+            local=LumaGuideSettings(**{key: c.value() for key, c in self.local_parameters.items()}),
+            export_format=self.export_format.currentData(),
+            export_json=self.export_json.isChecked(),
         )
 
     def apply_settings(self, settings: HdrSettings):
         self._applying = True
+        self.algorithm.setCurrentIndex(self.algorithm.findData(settings.algorithm))
+        self._sync_algorithm_controls()
+        for key, control in self.local_parameters.items():
+            control.set_value(getattr(settings.local, key))
         for key, control in self.parameters.items():
             control.set_value(getattr(settings, key))
         self.device.set_value(settings.device)
         self.debanding.setChecked(settings.debanding)
         self.transfer.setCurrentIndex(self.transfer.findData(settings.transfer))
         self.background.setCurrentIndex(self.background.findData(settings.background))
+        self.export_format.setCurrentIndex(self.export_format.findData(settings.export_format))
+        self.export_json.setChecked(settings.export_json)
         self.preset.setCurrentText(
-            next((name for name, value in PRESETS.items() if value == settings), "Custom")
+            next(
+                (
+                    name
+                    for name, value in self.active_presets().items()
+                    if (
+                        value.local == settings.local
+                        if settings.algorithm == "lumaguide"
+                        else replace(
+                            settings,
+                            local=value.local,
+                            export_format=value.export_format,
+                            export_json=value.export_json,
+                        )
+                        == value
+                    )
+                ),
+                "Custom",
+            )
         )
         self._applying = False
         self.update_notice()
         self._request_gpu()
+        self._invalidate_running_preview()
+        if self.selected_file():
+            self.select_file(self.queue.currentRow(), debounce=True)
+        else:
+            self._request_live_preview()
 
     def _start_decoders(self):
         if self._closing:
@@ -385,6 +463,8 @@ class StudioWindow(QMainWindow):
                 logging.getLogger(__name__).warning("Cannot start image decoder: %s", error)
 
     def _request_gpu(self):
+        if self.algorithm.currentData() != "nvidia":
+            return
         device = self.device.value()
         if device != self._gpu_index:
             self._gpu_index = device
@@ -401,8 +481,69 @@ class StudioWindow(QMainWindow):
             self.memory_estimate.set_image(info)
 
     def choose_preset(self, name):
-        if not self._applying and name in PRESETS:
-            self.apply_settings(PRESETS[name])
+        presets = self.active_presets()
+        if not self._applying and name in presets:
+            current = self.current_settings()
+            chosen = presets[name]
+            if current.algorithm == "lumaguide":
+                chosen = replace(current, local=chosen.local)
+            else:
+                chosen = replace(
+                    chosen,
+                    local=current.local,
+                    export_format=current.export_format,
+                    export_json=current.export_json,
+                )
+            self.apply_settings(chosen)
+
+    def active_presets(self):
+        if self.algorithm.currentData() == "lumaguide":
+            return {
+                name: HdrSettings(algorithm="lumaguide", local=value)
+                for name, value in LOCAL_PRESETS.items()
+            }
+        return PRESETS
+
+    def _sync_algorithm_controls(self):
+        local = self.algorithm.currentData() == "lumaguide"
+        for control in (*self.parameters.values(), self.debanding, self.device):
+            control.setVisible(not local)
+        for control in self.local_parameters.values():
+            control.setVisible(local)
+        self.memory_estimate.setVisible(not local)
+        self.preset.blockSignals(True)
+        self.preset.clear()
+        self.preset.addItems([*self.active_presets(), "Custom"])
+        self.preset.blockSignals(False)
+
+    def algorithm_changed(self, *_):
+        if not self._applying:
+            self._sync_algorithm_controls()
+            if self.selected_file():
+                self.select_file(self.queue.currentRow(), debounce=True)
+            self.parameter_changed()
+            self._request_gpu()
+
+    def local_parameter_changed(self):
+        # Keep the coupled brightness controls valid while dragging either one.
+        peak = self.local_parameters["peak_nits"].value()
+        white = self.local_parameters["paper_white"]
+        white.spin.setMaximum(min(500, peak))
+        white.slider.setMaximum(min(500, peak))
+        self.parameter_changed()
+
+    def reset_algorithm(self):
+        current = self.current_settings()
+        self.apply_settings(
+            replace(current, local=LumaGuideSettings())
+            if current.algorithm == "lumaguide"
+            else replace(
+                HdrSettings(),
+                local=current.local,
+                export_format=current.export_format,
+                export_json=current.export_json,
+            )
+        )
 
     def parameter_changed(self, *_):
         if not self._applying:
@@ -410,6 +551,110 @@ class StudioWindow(QMainWindow):
             self.preset.setCurrentText("Custom")
             self.preset.blockSignals(False)
             self.update_notice()
+            self._invalidate_running_preview()
+            self._request_live_preview(debounce=True)
+
+    def _request_key(self, request):
+        return (request["files"][0], HdrSettings.from_dict(request["settings"]).processing_key())
+
+    def _current_key(self):
+        return self.selected_file(), self.current_settings().processing_key()
+
+    def _invalidate_running_preview(self):
+        if self.job is None or self.job.request["mode"] != "preview":
+            return
+        source = (
+            self.selected_file() if self.live_preview.isChecked() else self.job.request["files"][0]
+        )
+        target = source, self.current_settings().processing_key()
+        if self._request_key(self.job.request) != target:
+            self._discard_preview = True
+            self.job.cancel()
+
+    def live_preview_changed(self, enabled):
+        if not enabled:
+            self._live_pending = False
+            self._live_timer.stop()
+            if self.job and self.job.request.get("live_preview"):
+                self._discard_preview = True
+                self.job.cancel()
+        else:
+            self._request_live_preview()
+        self._set_processing_source(self.processing_source)
+
+    def _request_live_preview(self, *, debounce=False):
+        if self._closing or self._applying or not self.live_preview.isChecked():
+            return
+        if not self.selected_file():
+            return
+        self._live_pending = True
+        self._invalidate_running_preview()
+        if self.job:
+            if (
+                self.job.request["mode"] == "preview"
+                and not self._discard_preview
+                and self._request_key(self.job.request) == self._current_key()
+            ):
+                self._live_pending = False
+                self._live_timer.stop()
+                return
+        if debounce:
+            self._live_timer.start()
+        if self.job:
+            return
+        if not self._live_timer.isActive():
+            self._start_pending_preview()
+
+    def _result_matches(self, result):
+        if (
+            not result
+            or HdrSettings.from_dict(result["settings"]).processing_key()
+            != self.current_settings().processing_key()
+        ):
+            return False
+        try:
+            stamp = Path(result["source"]).stat()
+            return result.get("source_stamp", [stamp.st_mtime_ns, stamp.st_size]) == [
+                stamp.st_mtime_ns,
+                stamp.st_size,
+            ]
+        except OSError:
+            return False
+
+    def _start_pending_preview(self):
+        if self._closing or self.job or not self._live_pending or self._live_timer.isActive():
+            return
+        self._live_pending = False
+        source = self.selected_file()
+        if (
+            self.live_preview.isChecked()
+            and source
+            and not self._result_matches(self.results.get(source))
+        ):
+            self.start_job("preview", [source], live=True)
+
+    def _activate_algorithm_result(self, source):
+        key = (source, self.algorithm.currentData())
+        result = self._preview_cache.get(key) or self.results.get(source)
+        if result and HdrSettings.from_dict(result["settings"]).algorithm == key[1]:
+            self.results[source] = result
+            if key in self._preview_cache:
+                self._preview_cache.move_to_end(key)
+            return result
+        self.results.pop(source, None)
+        return None
+
+    def _cache_result(self, result):
+        algorithm = HdrSettings.from_dict(result["settings"]).algorithm
+        key = result["source"], algorithm
+        self._preview_cache[key] = result
+        self._preview_cache.move_to_end(key)
+        # Bound disk references too: at most eight file/algorithm pairs.
+        while len(self._preview_cache) > 8:
+            oldest = next(key for key in self._preview_cache if key[0] != self.selected_file())
+            removed = self._preview_cache.pop(oldest)
+            if self.results.get(removed["source"]) is removed:
+                self.results.pop(removed["source"], None)
 
     def selected_file(self):
         index = self.queue.currentRow()
@@ -436,7 +681,7 @@ class StudioWindow(QMainWindow):
                 self.queue.item(self.queue.count() - 1).setToolTip(str(path))
         if self.queue.currentRow() < 0 and self.files:
             self.queue.setCurrentRow(0)
-        self.set_busy(False)
+        self.set_busy(self.job is not None)
 
     def clear_files(self):
         if self.job:
@@ -450,29 +695,33 @@ class StudioWindow(QMainWindow):
         self._displayed_source = None
         self.files.clear()
         self.results.clear()
+        self._preview_cache.clear()
+        self._live_pending = False
+        self._live_timer.stop()
         self._split_on_load.clear()
         self.outputs.clear()
         self._purge_job_dirs(keep=[self.last_log.parent] if self.last_log else ())
         self.queue.clear()
         self.canvas.set_images(QPixmap())
+        self._purge_job_dirs(keep=[self.last_log.parent] if self.last_log else ())
         self.image_title.setText("No image")
         self.image_info.clear()
         self.set_busy(False)
         self.update_notice()
 
-    def select_file(self, _index):
+    def select_file(self, _index, *, debounce=False):
         source = self.selected_file()
         if not source:
             self.memory_estimate.set_image(None)
             return
-        result = self.results.get(source)
+        result = self._activate_algorithm_result(source)
         self.memory_estimate.set_image(result["info"] if result else None)
         self.metadata_loader.submit(source_info, source, self.info_decoder)
         if self._displayed_source != source:
             self.canvas.set_images(QPixmap())
         self.loading_preview = True
-        self.canvas.set_hdr_suspended(source == self.processing_source)
-        if source == self.processing_source:
+        self.canvas.set_hdr_suspended(self._selected_processing())
+        if self._selected_processing():
             self.canvas.mode = "before"
         self.image_title.setText(Path(source).name)
         self.image_title.setToolTip(source)
@@ -481,6 +730,8 @@ class StudioWindow(QMainWindow):
         # A quick selection can precede the one-second grace period. Check again
         # after it expires instead of waiting for that abandoned decode to finish.
         QTimer.singleShot(1000, self._interrupt_obsolete_decodes)
+        if result and result.get("before"):
+            self._loading_job_dirs.add(Path(result["before"]).parent)
         self.preview_loader.submit(
             load_preview,
             source,
@@ -489,6 +740,8 @@ class StudioWindow(QMainWindow):
             self.preview_decoder,
         )
         self.update_notice()
+        self._invalidate_running_preview()
+        self._request_live_preview(debounce=debounce)
 
     def _interrupt_obsolete_decodes(self):
         if self._closing:
@@ -516,6 +769,7 @@ class StudioWindow(QMainWindow):
         self.image_info.setText(f"{info['width']} x {info['height']} | {info['input_profile']}")
         self.open_button.setEnabled(preview.source in self.outputs and self.job is None)
         self.update_notice()
+        self._purge_job_dirs()
 
     def _preview_failed(self, error):
         if self._closing:
@@ -524,6 +778,12 @@ class StudioWindow(QMainWindow):
         self.canvas.set_images(QPixmap())
         self.image_info.setText(error)
         self.update_notice()
+        self._purge_job_dirs()
+
+    def _preview_reads_finished(self):
+        self._loading_job_dirs.clear()
+        if not self._closing:
+            self._purge_job_dirs()
 
     def set_view(self, mode):
         if self._selected_processing() or self.loading_preview:
@@ -569,18 +829,29 @@ class StudioWindow(QMainWindow):
 
     def _fullscreen_closed(self):
         self.fullscreen_preview = None
+        self._purge_job_dirs()
 
     def _fullscreen_hint_finished(self):
         self._fullscreen_hint_seen = True
 
     def _selected_processing(self):
-        return self.processing_source is not None and self.processing_source == self.selected_file()
+        interactive = (
+            self.job is not None
+            and self.job.request["mode"] == "preview"
+            and self.live_preview.isChecked()
+        )
+        return (
+            not interactive
+            and self.processing_source is not None
+            and self.processing_source == self.selected_file()
+        )
 
     def _set_processing_source(self, source):
         self.processing_source = source
         self._split_on_load.discard(source)
         if (
             source is not None
+            and self._selected_processing()
             and self.fullscreen_preview is not None
             and self.fullscreen_preview.source == source
         ):
@@ -614,8 +885,9 @@ class StudioWindow(QMainWindow):
         result = self.results.get(self.selected_file())
         outdated = False
         if result:
-            status += f" | Peak: {result['statistics']['peak_luminance_nits']:.0f}nit"
-            outdated = result["settings"] != self.current_settings().to_dict()
+            peak_label = "Preview peak" if result.get("statistics_scope") == "preview" else "Peak"
+            status += f" | {peak_label}: {result['statistics']['peak_luminance_nits']:.0f}nit"
+            outdated = not self._result_matches(result)
             if outdated:
                 status += " (Outdated)"
         self.display_status.setText(status)
@@ -635,9 +907,12 @@ class StudioWindow(QMainWindow):
         if not self.job and self.files:
             self.start_job("export", self.files.copy())
 
-    def start_job(self, mode, files):
+    def start_job(self, mode, files, *, live=False):
         if self.job or not files:
             return
+        if not live:
+            self._live_timer.stop()
+            self._live_pending = False
         job_id = new_job_id()
         job_dir = create_owned_dir(jobs_root() / job_id)
         self._session_jobs.add(job_dir)
@@ -648,21 +923,43 @@ class StudioWindow(QMainWindow):
             "output_dir": str(self.destination),
             "job_dir": str(job_dir),
             "staging_tag": job_id,
+            "live_preview": live,
         }
+        if mode == "preview":
+            try:
+                stamp = Path(files[0]).stat()
+            except OSError:
+                stamp = None  # The worker reports missing inputs through the normal error path.
+            for cached in reversed(self._preview_cache.values()):
+                if (
+                    stamp is not None
+                    and cached["source"] == files[0]
+                    and cached.get("source_stamp") == [stamp.st_mtime_ns, stamp.st_size]
+                    and cached["settings"]["background"] == request["settings"]["background"]
+                ):
+                    request["preview_input"] = {
+                        "source": files[0],
+                        "source_stamp": cached["source_stamp"],
+                        "background": cached["settings"]["background"],
+                        "path": cached["before"],
+                    }
+                    break
         runner = JobRunner(request, self)
         self.job = runner
+        self._discard_preview = False
         self._set_processing_source(files[0])
         self.last_log = runner.log_path
         runner.event.connect(self.job_event)
         runner.finished.connect(self.job_finished)
         self.set_busy(True)
-        self.status.setText("Starting NVIDIA TrueHDR...")
+        self.status.setText(f"Starting {self.algorithm.currentText()}...")
         self.log_button.setEnabled(True)
         runner.start()
 
     def set_busy(self, busy):
-        for widget in (self.add_button, self.clear_button, self.settings_panel):
+        for widget in (self.add_button, self.clear_button):
             widget.setEnabled(not busy)
+        self.settings_panel.setEnabled(not busy or self.job.request["mode"] == "preview")
         self.preview_button.setEnabled(not busy and bool(self.files))
         self.export_button.setEnabled(not busy and bool(self.files))
         self.open_button.setEnabled(not busy and self.selected_file() in self.outputs)
@@ -672,6 +969,12 @@ class StudioWindow(QMainWindow):
             self.progress.setValue(100 if self.results else 0)
 
     def job_event(self, event):
+        if event.get("job_id") is not None and (
+            not self.job or event["job_id"] != self.job.request.get("staging_tag")
+        ):
+            return
+        if self.job and self.job.request["mode"] == "preview" and self._discard_preview:
+            return
         kind = event.get("event")
         if kind == "progress":
             source = event.get("source")
@@ -687,7 +990,9 @@ class StudioWindow(QMainWindow):
             )
         elif kind == "file_done":
             result = event["result"]
-            self.results[result["source"]] = result
+            self._cache_result(result)
+            if HdrSettings.from_dict(result["settings"]).algorithm == self.algorithm.currentData():
+                self.results[result["source"]] = result
             self._split_on_load.add(result["source"])
             if result["output"]:
                 self.outputs[result["source"]] = result["output"]
@@ -702,16 +1007,38 @@ class StudioWindow(QMainWindow):
 
     def _purge_job_dirs(self, keep=()):
         """Delete this session's job directories that no result references any more."""
-        referenced = {Path(r["before"]).parent for r in self.results.values() if r.get("before")}
+        referenced = {
+            Path(r["before"]).parent
+            for r in (*self.results.values(), *self._preview_cache.values())
+            if r.get("before")
+        }
+        referenced.update(self._loading_job_dirs)
+        for canvas in (
+            self.canvas,
+            self.fullscreen_preview.canvas if self.fullscreen_preview else None,
+        ):
+            if canvas is not None and canvas.hdr_path:
+                referenced.add(Path(canvas.hdr_path).parent)
+        if self.job:
+            referenced.add(Path(self.job.request["job_dir"]))
+            if cached_input := self.job.request.get("preview_input"):
+                referenced.add(Path(cached_input["path"]).parent)
+        if self.last_log:
+            referenced.add(self.last_log.parent)
         referenced.update(Path(path) for path in keep)
         for directory in list(self._session_jobs):
             if directory not in referenced:
-                remove_owned_dir(directory)
-                self._session_jobs.discard(directory)
+                if remove_owned_dir(directory):
+                    self._session_jobs.discard(directory)
 
     def job_finished(self):
+        if self.sender() is not None and self.sender() is not self.job:
+            return
         runner = self.job
+        if runner is None:
+            return
         outcome = runner.outcome
+        automatic = runner.request.get("live_preview", False)
         self.job = None
         self._set_processing_source(None)
         runner.deleteLater()
@@ -722,7 +1049,10 @@ class StudioWindow(QMainWindow):
             self.status.setText("Cancelled")
         elif outcome.get("event") == "error":
             self.status.setText("Processing failed")
-            QMessageBox.warning(self, "Processing failed", outcome["message"])
+            if not automatic:
+                QMessageBox.warning(self, "Processing failed", outcome["message"])
+            else:
+                self.status.setText(f"Preview failed: {outcome['message']}")
         else:
             results = outcome.get("results", [])
             good = [r for r in results if "error" not in r]
@@ -731,18 +1061,25 @@ class StudioWindow(QMainWindow):
             self.status.setText(
                 f"Completed: {len(good)} | Exported: {exported} | Failed: {len(failed)}"
             )
-            if failed:
+            if failed and automatic:
+                self.status.setText(f"Preview failed: {failed[0]['error']}")
+            if failed and not automatic:
                 QMessageBox.warning(
                     self,
                     "Some images failed",
                     "\n\n".join(f"{Path(r['source']).name}: {r['error']}" for r in failed[:5]),
                 )
         self.update_notice()
+        self._start_pending_preview()
 
     def cancel(self):
+        self._live_pending = False
+        self._live_timer.stop()
         if self.job:
+            if self.job.request["mode"] == "preview":
+                self._discard_preview = True
             self.job.cancel()
-            self.status.setText("Stopping the GPU worker...")
+            self.status.setText("Stopping the processing worker...")
 
     def choose_output(self):
         chosen = QFileDialog.getExistingDirectory(self, "Output directory", str(self.destination))
@@ -799,10 +1136,10 @@ class StudioWindow(QMainWindow):
             f"RTX HDR Image Studio {__version__}\nMIT License\n\n"
             "Created with AI coding assistants, OpenAI Codex (ChatGPT) and Claude AI "
             "(Anthropic), under human direction.\n\n"
-            "1. Add SDR images and adjust the NVIDIA parameters.\n"
+            "1. Add SDR images, select an algorithm and adjust its parameters.\n"
             "2. Generate a preview; drag the comparison divider.\n"
             "Use Fullscreen or double-click the image to enlarge it. Double-click or press Esc to return.\n"
-            "3. Export the queue to verified FP16 scRGB JXR.\n\n"
+            "3. Select JPEG XR, HDR AVIF, Ultra HDR JPEG or HDR JPEG XL and export the queue.\n\n"
             "Ctrl+O: add | Ctrl+R: preview | Ctrl+E: export\n\n"
             "Windows wallpaper resizing may lose HDR. Prepare suitable input dimensions yourself. "
             "This tool preserves export dimensions and does not change display or wallpaper settings.\n\n"
@@ -818,10 +1155,12 @@ class StudioWindow(QMainWindow):
         event.acceptProposedAction()
 
     def closeEvent(self, event):
+        self._live_pending = False
+        self._live_timer.stop()
         if self.job:
             self.job.cancel()
             if not self.job.wait(5000):
-                self.status.setText("Waiting for the GPU worker to stop...")
+                self.status.setText("Waiting for the processing worker to stop...")
                 event.ignore()
                 return
         self._closing = True

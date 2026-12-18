@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.3.0 - 2026-11-04
+
+- Bound preview decoding, inference and cache images to 1920×1080 with aspect ratio preserved; exports still process original dimensions.
+- Add optional Live preview with a 200 ms debounce after the last parameter change: cancel obsolete generation immediately, then start only the latest request after both debounce and worker teardown. Cache each algorithm independently, reuse reduced inputs, and bound disk references to eight image/algorithm pairs without retaining inactive pixel arrays or GPU textures.
+
+- Make companion settings/metadata JSON export optional for all formats; Export JSON is unchecked by default and is saved with presets.
+
+- Add HDR AVIF (12-bit BT.2020/PQ), Ultra HDR JPEG (SDR base and HDR gain map), and HDR JPEG XL (16-bit BT.2020/PQ with lossless PQ sample verification) exports alongside JPEG XR.
+- Add an export format selector shared by NVIDIA and LumaGuide. Save format selection with presets, preserve it through algorithm presets/reset, and record the encoding in export metadata.
+- Decode new exports before publication; reject unsupported Ultra HDR sizes before processing. Reuse atomic, collision-safe staging and cancellation cleanup for every format.
+
+- Add LumaGuide CPU inverse tone mapping alongside NVIDIA TrueHDR, with independent parameter controls and Natural/Vivid/Bright/Subtle presets.
+- Preserve algorithm selection and both parameter sets in saved presets and export metadata; existing presets continue to select NVIDIA.
+- Share the native HDR preview and verified FP16 scRGB JPEG XR export between both algorithms. LumaGuide uses a global guided base and bounded RGB strips, with CPU memory preflight and no CUDA dependency.
+
 ## 1.2.1 - 2026-11-02
 
 Security, stability, and performance fixes from the 2026-11-02 code audits.

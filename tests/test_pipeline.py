@@ -66,7 +66,7 @@ def test_batch_continues_and_closes_engine_with_valid_outputs(tmp_path):
         {
             "mode": "export",
             "files": [paths[0], str(bad), paths[1]],
-            "settings": HdrSettings().to_dict(),
+            "settings": HdrSettings(export_json=True).to_dict(),
             "job_dir": str(tmp_path / "cache"),
             "output_dir": str(tmp_path / "exports"),
         },

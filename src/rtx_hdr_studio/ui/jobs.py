@@ -66,7 +66,7 @@ class JobRunner(QThread):
                             event = json.loads(line[len(EVENT_PREFIX) :])
                         except ValueError:
                             continue
-                        self.event.emit(event)
+                        self.event.emit({**event, "job_id": self.request.get("staging_tag")})
                         if event.get("event") in ("finished", "error"):
                             final = event
             code = self._process.wait()

@@ -34,6 +34,7 @@ class LatestTask(QObject):
     completed = Signal(int, object, object)
     ready = Signal(object)
     failed = Signal(str)
+    idle = Signal()
 
     def __init__(self, parent=None, executor=CPU_POOL):
         super().__init__(parent)
@@ -81,6 +82,8 @@ class LatestTask(QObject):
                 self.failed.emit(error)
         if self._pending is not None and self._future is None:
             self._launch()
+        if self._future is None and self._pending is None:
+            self.idle.emit()
 
     def cancel(self):
         self._generation += 1

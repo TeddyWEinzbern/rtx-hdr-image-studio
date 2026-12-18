@@ -55,7 +55,7 @@ def test_unsigned_16bit_grayscale_preview_keeps_mid_gray(tmp_path):
     path = tmp_path / "large.png"
     Image.fromarray(np.full((2200, 4000), 32768, np.uint16)).save(path)
     rgb, info = load_image(path, preview=True)
-    assert rgb.shape == (2112, 3840, 3) and (info["width"], info["height"]) == (4000, 2200)
+    assert rgb.shape == (1056, 1920, 3) and (info["width"], info["height"]) == (4000, 2200)
     assert np.all(rgb == 128)
 
 
@@ -141,20 +141,20 @@ def test_preview_resize_retains_negative_and_highlight_values(tmp_path):
     path = tmp_path / "cache.npy"
     save_hdr_preview(path, pixels)
     preview = np.load(path, allow_pickle=False)
-    assert preview.shape[1] == 3840
+    assert preview.shape[1] == 1920
     np.testing.assert_array_equal(preview[0, 0], [12.5, -0.125, 2.5])
 
 
 @pytest.mark.parametrize(
     "size, expected",
     [
-        ((3840, 2160), (3840, 2160)),
+        ((3840, 2160), (1920, 1080)),
         ((1920, 1080), (1920, 1080)),
-        ((2000, 2000), (2000, 2000)),
-        ((4000, 2000), (3840, 1920)),
-        ((3000, 2400), (2700, 2160)),
-        ((7680, 4320), (3840, 2160)),
-        ((2160, 3840), (1215, 2160)),
+        ((2000, 2000), (1080, 1080)),
+        ((4000, 2000), (1920, 960)),
+        ((3000, 2400), (1350, 1080)),
+        ((7680, 4320), (1920, 1080)),
+        ((2160, 3840), (608, 1080)),
     ],
 )
 def test_preview_bounds_preserve_aspect_ratio_without_upscaling(size, expected):

@@ -8,8 +8,8 @@ from pathlib import Path
 
 from . import __version__
 from .color import hdr_statistics, sdr_preview
-from .engine import HdrEngine, NvidiaEngine
-from .export import write_jxr
+from .engine import HdrEngine, create_engine
+from .export import FORMATS, check_export_size, write_hdr
 from .image_io import (
     image_info,
     load_image,
@@ -28,7 +28,7 @@ EVENT_PREFIX = "@HDRJSON:"
 def process_files(
     request: dict,
     emit: Callable[[dict], None],
-    engine_factory: Callable[[int], HdrEngine] = NvidiaEngine,
+    engine_factory: Callable[[int], HdrEngine] | None = None,
 ) -> list[dict]:
     with ProcessingLock():
         return _process_files(request, emit, engine_factory)
@@ -47,10 +47,18 @@ def _process_files(request, emit, engine_factory):
     output_dir = Path(request["output_dir"])
     staging_tag = request.get("staging_tag")
     staging_prefix(staging_tag)  # Validate before any work starts.
-    engine = engine_factory(settings.device)
+    engine = engine_factory(settings.device) if engine_factory else create_engine(settings)
     try:
         results = _process_all(
-            files, settings, engine, emit, job_dir, mode, output_dir, staging_tag
+            files,
+            settings,
+            engine,
+            emit,
+            job_dir,
+            mode,
+            output_dir,
+            staging_tag,
+            request.get("preview_input"),
         )
     except BaseException:
         # Keep the original failure; a second error while closing is only logged.
@@ -63,7 +71,9 @@ def _process_files(request, emit, engine_factory):
     return results
 
 
-def _process_all(files, settings, engine, emit, job_dir, mode, output_dir, staging_tag):
+def _process_all(
+    files, settings, engine, emit, job_dir, mode, output_dir, staging_tag, preview_input=None
+):
     results = []
     for index, source in enumerate(files):
         started = time.perf_counter()
@@ -93,21 +103,29 @@ def _process_all(files, settings, engine, emit, job_dir, mode, output_dir, stagi
                     mode,
                     output_dir,
                     staging_tag,
+                    preview_input,
                 )
             result = {
                 "source": source,
                 **data,
                 "settings": settings.to_dict(),
                 "gpu": engine.name,
+                "algorithm": settings.algorithm,
+                "engine": engine.name,
                 "seconds": round(time.perf_counter() - started, 3),
-                "format": "linear scRGB FP16 RGBA JPEG XR",
+                "format": FORMATS[settings.export_format][2],
+                "export_format": settings.export_format,
                 "version": __version__,
             }
-            if result["output"]:
+            if result["output"] and settings.export_json:
                 try:
                     with (
                         Path(result["output"])
-                        .with_suffix(".settings.json")
+                        .with_suffix(
+                            ".settings.json"
+                            if settings.export_format == "jxr"
+                            else Path(result["output"]).suffix + ".settings.json"
+                        )
                         .open("x", encoding="utf-8") as file
                     ):
                         json.dump(result, file, indent=2)
@@ -129,12 +147,40 @@ def _process_all(files, settings, engine, emit, job_dir, mode, output_dir, stagi
 
 
 def _process_image(
-    source, settings, engine, stage, index, job_dir, mode, output_dir, staging_tag=None
+    source,
+    settings,
+    engine,
+    stage,
+    index,
+    job_dir,
+    mode,
+    output_dir,
+    staging_tag=None,
+    preview_input=None,
 ):
+    stamp = Path(source).stat()
+    source_stamp = [stamp.st_mtime_ns, stamp.st_size]
+    info = image_info(source)
+    processing_size = (info["width"], info["height"])
+    if mode == "preview":
+        processing_size = preview_size(*processing_size)
+    if mode == "export":
+        check_export_size(settings.export_format, info["width"], info["height"])
     if check := getattr(engine, "check_resources", None):
-        info = image_info(source)
-        check(info["width"], info["height"])
-    rgb, info = load_image(source, settings.background)
+        check(*processing_size)
+    if mode == "preview":
+        if (
+            isinstance(preview_input, dict)
+            and preview_input.get("source") == source
+            and preview_input.get("source_stamp") == source_stamp
+            and preview_input.get("background") == settings.background
+        ):
+            rgb, _ = load_image(preview_input["path"], preview=True)
+        else:
+            rgb, info = load_image(source, settings.background, preview=True)
+    else:
+        rgb, info = load_image(source, settings.background)
+    processing_size = (rgb.shape[1], rgb.shape[0])
     before, after, hdr = [
         job_dir / f"{index}-{name}" for name in ("before.png", "after.png", "hdr.npy")
     ]
@@ -147,15 +193,16 @@ def _process_image(
     statistics = getattr(engine, "last_statistics", None) or hdr_statistics(scrgb)
     stage("Building preview")
     # Tone-map only the bounded HDR preview rather than another full-size image.
-    preview = resize_linear(scrgb, *preview_size(info["width"], info["height"]))
-    save_sdr_preview(after, sdr_preview(preview, settings.luminance))
+    preview = resize_linear(scrgb, *preview_size(*processing_size))
+    save_sdr_preview(after, sdr_preview(preview, settings.preview_peak))
     save_hdr_preview(hdr, preview)
     output = None
     if mode == "export":
-        stage("Saving and verifying JPEG XR")
-        output = write_jxr(
-            output_dir / f"{Path(source).stem}_HDR.jxr",
+        stage(f"Saving and verifying {FORMATS[settings.export_format][0]}")
+        output = write_hdr(
+            output_dir / f"{Path(source).stem}_HDR{FORMATS[settings.export_format][1]}",
             scrgb,
+            settings.export_format,
             staging_tag=staging_tag,
             trusted_range=getattr(engine, "output_range_trusted", False),
         )
@@ -166,4 +213,7 @@ def _process_image(
         "hdr_preview": str(hdr),
         "info": info,
         "statistics": statistics,
+        "processing_size": list(processing_size),
+        "statistics_scope": "preview" if mode == "preview" else "full-resolution",
+        "source_stamp": source_stamp,
     }
